@@ -1,0 +1,16 @@
+{
+  "name": "qcm-backend",
+  "main": "src/index.js",
+  "compatibility_date": "2024-09-23",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // ✅ Workers FREE tier: 100,000 requests/day
+  // ✅ nodejs_compat: allow bcryptjs, jsonwebtoken, etc.
+
+  "vars": {
+    "NODE_ENV": "production"
+  }
+  // Secrets (DATABASE_URL, JWT_SECRET, etc.) are set via:
+  //   wrangler secret put DATABASE_URL
+}
+

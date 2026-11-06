@@ -1,11 +1,12 @@
 const { sequelize } = require('../config/db');
+const { TRUE, returningId, getInsertedId } = require('../config/sqlDialect');
 
 // 1. Get subjects assigned to this teacher
 const getMySubjects = async (req, res) => {
   try {
     const teacherId = req.user.id;
     const subjects = await sequelize.query(
-      `SELECT * FROM subjects WHERE teacherId = :teacherId AND isActive = 1`,
+      `SELECT * FROM subjects WHERE teacherId = :teacherId AND isActive = ${TRUE}`,
       { replacements: { teacherId }, type: sequelize.QueryTypes.SELECT }
     );
     res.json(subjects);
@@ -86,13 +87,13 @@ const createMyQuestion = async (req, res) => {
     }
     const result = await sequelize.query(
       `INSERT INTO questions (subjectId, questionText, option_a, option_b, option_c, option_d, correctAnswer, explanation, difficulty, points) 
-       VALUES (:subjectId, :questionText, :option_a, :option_b, :option_c, :option_d, :correctAnswer, :explanation, :difficulty, :points)`,
+       VALUES (:subjectId, :questionText, :option_a, :option_b, :option_c, :option_d, :correctAnswer, :explanation, :difficulty, :points)${returningId}`,
       {
         replacements: { subjectId, questionText, option_a, option_b, option_c, option_d, correctAnswer, explanation: explanation || '', difficulty: difficulty || 'medium', points: points || 1 },
         type: sequelize.QueryTypes.INSERT
       }
     );
-    res.status(201).json({ id: result[0], message: 'បង្កើតសំណួរបានជោគជ័យ' });
+    res.status(201).json({ id: getInsertedId(result), message: 'បង្កើតសំណួរបានជោគជ័យ' });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

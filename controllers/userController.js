@@ -4,13 +4,10 @@ const { Op } = require('sequelize');
 const bcrypt = require('bcryptjs');
 const XLSX = require('xlsx');
 const multer = require('multer');
+const { toBool } = require('../config/sqlDialect');
 
 // សម្រាប់ import (memory storage)
 const upload = multer({ storage: multer.memoryStorage() });
-
-// ──────────────────────────────────────────────────────────
-//  Existing functions
-// ──────────────────────────────────────────────────────────
 
 // @desc    Get all users
 const getUsers = async (req, res) => {
@@ -48,10 +45,13 @@ const createUser = async (req, res) => {
     if (userExists) return res.status(400).json({ message: 'អ្នកប្រើប្រាស់មានរួចហើយ' });
 
     const user = await User.create({
-      username, email, password, fullName,
+      username,
+      email,
+      password,
+      fullName,
       role: role || 'student',
       classId: role === 'student' ? (classId || null) : null,
-      isActive: isActive !== undefined ? isActive : true
+      isActive: isActive !== undefined ? toBool(isActive) : true
     });
     const userWithoutPassword = user.toJSON();
     delete userWithoutPassword.password;
@@ -81,7 +81,7 @@ const updateUser = async (req, res) => {
     if (email) user.email = email;
     if (fullName) user.fullName = fullName;
     if (role) user.role = role;
-    if (isActive !== undefined) user.isActive = isActive;
+    if (isActive !== undefined) user.isActive = toBool(isActive);
     if (password) user.password = password;
 
     const effectiveRole = role || user.role;

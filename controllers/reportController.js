@@ -1,4 +1,5 @@
 const { sequelize } = require('../config/db');
+const { groupConcat, TRUE } = require('../config/sqlDialect');
 
 const getStatistics = async (req, res) => {
   try {
@@ -6,7 +7,7 @@ const getStatistics = async (req, res) => {
            totalExams, totalCompletedExams, avgScore] = await Promise.all([
       sequelize.query(`SELECT COUNT(*) as count FROM users WHERE role = 'student'`, { type: sequelize.QueryTypes.SELECT }),
       sequelize.query(`SELECT COUNT(*) as count FROM users WHERE role = 'teacher'`, { type: sequelize.QueryTypes.SELECT }),
-      sequelize.query(`SELECT COUNT(*) as count FROM subjects WHERE isActive = 1`, { type: sequelize.QueryTypes.SELECT }),
+      sequelize.query(`SELECT COUNT(*) as count FROM subjects WHERE isActive = ${TRUE}`, { type: sequelize.QueryTypes.SELECT }),
       sequelize.query(`SELECT COUNT(*) as count FROM questions`, { type: sequelize.QueryTypes.SELECT }),
       sequelize.query(`SELECT COUNT(*) as count FROM exams`, { type: sequelize.QueryTypes.SELECT }),
       sequelize.query(`SELECT COUNT(*) as count FROM exam_results WHERE status = 'completed'`, { type: sequelize.QueryTypes.SELECT }),
@@ -42,7 +43,7 @@ const getClassStatistics = async (req, res) => {
     // ២. Subjects/Course តាមថ្នាក់
     const subjectStats = await sequelize.query(
       `SELECT cs.classId,
-              GROUP_CONCAT(s.name ORDER BY s.name SEPARATOR ', ') AS subjects
+              ${groupConcat('s.name', 's.name')} AS subjects
        FROM class_subjects cs
        JOIN subjects s ON cs.subjectId = s.id
        GROUP BY cs.classId`,
@@ -73,7 +74,7 @@ const getClassStatistics = async (req, res) => {
        FROM exams e
        JOIN subjects s        ON e.subjectId = s.id
        JOIN class_subjects cs ON cs.subjectId = s.id
-       WHERE e.isActive = 1 AND e.endDate >= NOW()
+       WHERE e.isActive = ${TRUE} AND e.endDate >= NOW()
        ORDER BY e.startDate ASC`,
       { type: sequelize.QueryTypes.SELECT }
     );

@@ -112,6 +112,7 @@
 
 const Subject = require('../models/Subject');
 const { Op } = require('sequelize');
+const { toBool } = require('../config/sqlDialect');
 
 // Get all subjects
 const getSubjects = async (req, res) => {
@@ -161,7 +162,7 @@ const createSubject = async (req, res) => {
       name,
       description: description || '',
       teacherId: teacherId || null,
-      isActive: isActive !== undefined ? isActive : true
+      isActive: isActive !== undefined ? toBool(isActive) : true
     });
     
     res.status(201).json(subject);
@@ -192,7 +193,7 @@ const updateSubject = async (req, res) => {
       name: name || subject.name,
       description: description !== undefined ? description : subject.description,
       teacherId: teacherId !== undefined ? teacherId : subject.teacherId,
-      isActive: isActive !== undefined ? isActive : subject.isActive
+      isActive: isActive !== undefined ? toBool(isActive) : subject.isActive
     });
     
     res.json(subject);

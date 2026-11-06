@@ -1,4 +1,5 @@
 const { sequelize } = require('../config/db');
+const { random, orderCol, TRUE, returningId, getInsertedId, toBool } = require('../config/sqlDialect');
 
 // Get all exams for Admin
 const getExams = async (req, res) => {
@@ -67,7 +68,7 @@ const createExam = async (req, res) => {
     if (numberOfQuestions && numberOfQuestions > 0) {
       // Random mode: randomly select questions from subject as the pool
       const availableQuestions = await sequelize.query(
-        `SELECT id, points FROM questions WHERE subjectId = ? ORDER BY RAND() LIMIT ?`,
+        `SELECT id, points FROM questions WHERE subjectId = ? ORDER BY ${random} LIMIT ?`,
         { replacements: [subjectId, numberOfQuestions], type: sequelize.QueryTypes.SELECT }
       );
 
@@ -91,19 +92,19 @@ const createExam = async (req, res) => {
     // Create exam
     const result = await sequelize.query(
       `INSERT INTO exams (title, subjectId, description, duration, totalPoints, totalQuestions, startDate, endDate, numberOfQuestions, isActive) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${TRUE})${returningId}`,
       {
         replacements: [title, subjectId, description || '', duration, totalPoints, totalQuestions, startDate, endDate, numberOfQuestions || null],
         type: sequelize.QueryTypes.INSERT
       }
     );
 
-    const examId = result[0];
+    const examId = getInsertedId(result);
 
     // Save question pool to exam_questions table
     for (let i = 0; i < finalQuestionIds.length; i++) {
       await sequelize.query(
-        `INSERT INTO exam_questions (examId, questionId, \`order\`) VALUES (?, ?, ?)`,
+        `INSERT INTO exam_questions (examId, questionId, ${orderCol}) VALUES (?, ?, ?)`,
         { replacements: [examId, finalQuestionIds[i], i], type: sequelize.QueryTypes.INSERT }
       );
     }
@@ -140,7 +141,7 @@ const updateExam = async (req, res) => {
     if (duration) { updateQuery += `duration = ?, `; updateValues.push(duration); }
     if (startDate) { updateQuery += `startDate = ?, `; updateValues.push(startDate); }
     if (endDate) { updateQuery += `endDate = ?, `; updateValues.push(endDate); }
-    if (isActive !== undefined) { updateQuery += `isActive = ?, `; updateValues.push(isActive); }
+    if (isActive !== undefined) { updateQuery += `isActive = ?, `; updateValues.push(toBool(isActive)); }
     if (numberOfQuestions !== undefined) { updateQuery += `numberOfQuestions = ?, `; updateValues.push(numberOfQuestions); }
 
     updateQuery = updateQuery.slice(0, -2);
@@ -157,13 +158,13 @@ const updateExam = async (req, res) => {
 
       const currentExam = existingExam[0];
       const availableQuestions = await sequelize.query(
-        `SELECT id FROM questions WHERE subjectId = ? ORDER BY RAND() LIMIT ?`,
+        `SELECT id FROM questions WHERE subjectId = ? ORDER BY ${random} LIMIT ?`,
         { replacements: [subjectId || currentExam.subjectId, numberOfQuestions], type: sequelize.QueryTypes.SELECT }
       );
 
       for (let i = 0; i < availableQuestions.length; i++) {
         await sequelize.query(
-          `INSERT INTO exam_questions (examId, questionId, \`order\`) VALUES (?, ?, ?)`,
+          `INSERT INTO exam_questions (examId, questionId, ${orderCol}) VALUES (?, ?, ?)`,
           { replacements: [examId, availableQuestions[i].id, i], type: sequelize.QueryTypes.INSERT }
         );
       }
@@ -180,7 +181,7 @@ const updateExam = async (req, res) => {
 
       for (let i = 0; i < questionIds.length; i++) {
         await sequelize.query(
-          `INSERT INTO exam_questions (examId, questionId, \`order\`) VALUES (?, ?, ?)`,
+          `INSERT INTO exam_questions (examId, questionId, ${orderCol}) VALUES (?, ?, ?)`,
           { replacements: [examId, questionIds[i], i], type: sequelize.QueryTypes.INSERT }
         );
       }

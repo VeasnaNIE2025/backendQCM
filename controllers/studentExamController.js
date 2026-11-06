@@ -1,5 +1,6 @@
 const { sequelize } = require('../config/db');
 const User = require('../models/User'); // ✅ fix: User was not defined
+const { random, orderCol, TRUE, returningId, getInsertedId } = require('../config/sqlDialect');
 
 // ✅ Helper: Parse DB date string as UTC
 const parseUTC = (str) => {
@@ -26,7 +27,7 @@ const getAvailableExams = async (req, res) => {
        JOIN subjects s ON e.subjectId = s.id
        JOIN class_subjects cs ON cs.subjectId = s.id
        WHERE cs.classId = :classId
-       AND e.isActive = 1 
+       AND e.isActive = ${TRUE} 
        AND e.endDate >= :now
        ORDER BY e.startDate ASC`,
       {
@@ -104,7 +105,7 @@ const getExamDetails = async (req, res) => {
           `SELECT q.* FROM exam_questions eq
            LEFT JOIN questions q ON eq.questionId = q.id
            WHERE eq.examId = :examId
-           ORDER BY RAND()
+           ORDER BY ${random}
            LIMIT :limit`,
           {
             replacements: { examId, limit: examData.numberOfQuestions },
@@ -114,7 +115,7 @@ const getExamDetails = async (req, res) => {
 
         for (let i = 0; i < availableQuestions.length; i++) {
           await sequelize.query(
-            `INSERT INTO student_exam_questions (examId, studentId, questionId, \`order\`) 
+            `INSERT INTO student_exam_questions (examId, studentId, questionId, ${orderCol}) 
              VALUES (:examId, :studentId, :questionId, :order)`,
             {
               replacements: { examId, studentId, questionId: availableQuestions[i].id, order: i },
@@ -126,11 +127,11 @@ const getExamDetails = async (req, res) => {
         questions = availableQuestions.map(q => ({ ...q, points: 1 }));
       } else {
         const manualQuestions = await sequelize.query(
-          `SELECT q.*, eq.\`order\`
+          `SELECT q.*, eq.${orderCol}
            FROM exam_questions eq 
            LEFT JOIN questions q ON eq.questionId = q.id 
            WHERE eq.examId = :examId 
-           ORDER BY eq.\`order\` ASC`,
+           ORDER BY eq.${orderCol} ASC`,
           {
             replacements: { examId },
             type: sequelize.QueryTypes.SELECT
@@ -139,7 +140,7 @@ const getExamDetails = async (req, res) => {
 
         for (let i = 0; i < manualQuestions.length; i++) {
           await sequelize.query(
-            `INSERT INTO student_exam_questions (examId, studentId, questionId, \`order\`) 
+            `INSERT INTO student_exam_questions (examId, studentId, questionId, ${orderCol}) 
              VALUES (:examId, :studentId, :questionId, :order)`,
             {
               replacements: { examId, studentId, questionId: manualQuestions[i].id, order: i },
@@ -152,11 +153,11 @@ const getExamDetails = async (req, res) => {
       }
     } else {
       questions = await sequelize.query(
-        `SELECT q.*, seq.\`order\`
+        `SELECT q.*, seq.${orderCol}
          FROM student_exam_questions seq 
          LEFT JOIN questions q ON seq.questionId = q.id 
          WHERE seq.examId = :examId AND seq.studentId = :studentId 
-         ORDER BY seq.\`order\` ASC`,
+         ORDER BY seq.${orderCol} ASC`,
         {
           replacements: { examId, studentId },
           type: sequelize.QueryTypes.SELECT
@@ -227,11 +228,11 @@ const submitExam = async (req, res) => {
     }
 
     let questions = await sequelize.query(
-      `SELECT q.id, q.points, q.correctAnswer, seq.\`order\`
+      `SELECT q.id, q.points, q.correctAnswer, seq.${orderCol}
        FROM student_exam_questions seq 
        LEFT JOIN questions q ON seq.questionId = q.id 
        WHERE seq.examId = :examId AND seq.studentId = :studentId 
-       ORDER BY seq.\`order\` ASC`,
+       ORDER BY seq.${orderCol} ASC`,
       {
         replacements: { examId, studentId },
         type: sequelize.QueryTypes.SELECT
@@ -242,11 +243,11 @@ const submitExam = async (req, res) => {
 
     if (questions.length === 0) {
       questions = await sequelize.query(
-        `SELECT q.id, q.points, q.correctAnswer, eq.\`order\`
+        `SELECT q.id, q.points, q.correctAnswer, eq.${orderCol}
          FROM exam_questions eq 
          LEFT JOIN questions q ON eq.questionId = q.id 
          WHERE eq.examId = :examId 
-         ORDER BY eq.\`order\` ASC`,
+         ORDER BY eq.${orderCol} ASC`,
         {
           replacements: { examId },
           type: sequelize.QueryTypes.SELECT
@@ -289,14 +290,14 @@ const submitExam = async (req, res) => {
 
     const result = await sequelize.query(
       `INSERT INTO exam_results (examId, studentId, totalScore, percentage, submittedAt, status, createdAt, updatedAt) 
-       VALUES (:examId, :studentId, :totalScore, :percentage, NOW(), 'completed', NOW(), NOW())`,
+       VALUES (:examId, :studentId, :totalScore, :percentage, NOW(), 'completed', NOW(), NOW())${returningId}`,
       {
         replacements: { examId, studentId, totalScore, percentage },
         type: sequelize.QueryTypes.INSERT
       }
     );
 
-    const resultId = result[0];
+    const resultId = getInsertedId(result);
     console.log('Result saved ID:', resultId);
 
     for (const answer of studentAnswers) {
@@ -308,7 +309,7 @@ const submitExam = async (req, res) => {
             resultId,
             questionId: answer.questionId,
             selectedOption: answer.selectedOption,
-            isCorrect: answer.isCorrect ? 1 : 0,
+            isCorrect: !!answer.isCorrect,
             pointsEarned: answer.pointsEarned
           },
           type: sequelize.QueryTypes.INSERT

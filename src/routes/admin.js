@@ -1,0 +1,907 @@
+// src/routes/admin.js — Admin routes for Cloudflare Workers (Hono)
+// ✅ Replaces all admin controllers + routes/adminRoutes.js
+// ✅ Uses Neon SQL directly instead of Sequelize
+
+import { Hono } from 'hono';
+import { getSQL } from '../db.js';
+import { protect, admin } from '../middleware/auth.js';
+import bcryptjs from 'bcryptjs';
+
+const adminRouter = new Hono();
+
+// ── Image Upload via Cloudinary (public) ──────────────────────
+adminRouter.post('/upload-image', async (c) => {
+  try {
+    const formData = await c.req.formData();
+    const file = formData.get('image');
+    if (!file) return c.json({ message: 'No file uploaded' }, 400);
+
+    // Upload to Cloudinary via REST API
+    const cloudName = c.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = c.env.CLOUDINARY_API_KEY;
+    const apiSecret = c.env.CLOUDINARY_API_SECRET;
+
+    // Create auth signature
+    const timestamp = Math.floor(Date.now() / 1000);
+    const str = `timestamp=${timestamp}${apiSecret}`;
+    const msgBuffer = new TextEncoder().encode(str);
+    const hashBuffer = await crypto.subtle.digest('SHA-1', msgBuffer);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    const signature = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const uploadForm = new FormData();
+    uploadForm.append('file', file);
+    uploadForm.append('api_key', apiKey);
+    uploadForm.append('timestamp', timestamp.toString());
+    uploadForm.append('signature', signature);
+
+    const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
+      method: 'POST',
+      body: uploadForm
+    });
+
+    const result = await response.json();
+    if (!response.ok) return c.json({ message: result.error?.message || 'Upload failed' }, 400);
+    return c.json({ imageUrl: result.secure_url });
+  } catch (error) {
+    console.error('Upload error:', error);
+    return c.json({ message: error.message }, 500);
+  }
+});
+
+// ── All routes below require admin auth ──────────────────────
+adminRouter.use('/*', protect, admin);
+
+// ═══════════════════════════════════════════════════════════════
+// USERS
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/users', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const users = await sql`
+      SELECT u.id, u.username, u.email, u."fullName", u.role, u."isActive", u."createdAt",
+             u."classId", c.name as "className"
+      FROM users u
+      LEFT JOIN classes c ON u."classId" = c.id
+      ORDER BY u."createdAt" DESC
+    `;
+    return c.json(users);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/users/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const rows = await sql`
+      SELECT u.id, u.username, u.email, u."fullName", u.role, u."isActive", u."classId",
+             c.name as "className"
+      FROM users u
+      LEFT JOIN classes c ON u."classId" = c.id
+      WHERE u.id = ${id}
+    `;
+    if (rows.length === 0) return c.json({ message: 'មិនឃើញអ្នកប្រើប្រាស់' }, 404);
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.post('/users', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { username, email, password, fullName, role, classId, isActive } = await c.req.json();
+
+    const existing = await sql`SELECT id FROM users WHERE email = ${email} OR username = ${username}`;
+    if (existing.length > 0) return c.json({ message: 'អ្នកប្រើប្រាស់មានរួចហើយ' }, 400);
+
+    const hashedPassword = await bcryptjs.hash(password || 'password123', 10);
+    const finalClassId = classId || null;
+    const finalActive = isActive !== undefined ? isActive : true;
+
+    const rows = await sql`
+      INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+      VALUES (${username}, ${email}, ${hashedPassword}, ${fullName}, ${role || 'student'}, ${finalClassId}, ${finalActive}, NOW(), NOW())
+      RETURNING id, username, email, "fullName", role, "classId", "isActive"
+    `;
+    return c.json(rows[0], 201);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.put('/users/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const { username, email, fullName, role, classId, isActive, password } = body;
+
+    // Check if user exists
+    const existing = await sql`SELECT id FROM users WHERE id = ${id}`;
+    if (existing.length === 0) return c.json({ message: 'មិនឃើញអ្នកប្រើប្រាស់' }, 404);
+
+    if (password) {
+      const hashed = await bcryptjs.hash(password, 10);
+      await sql`
+        UPDATE users SET
+          username = COALESCE(${username}, username),
+          email = COALESCE(${email}, email),
+          "fullName" = COALESCE(${fullName}, "fullName"),
+          role = COALESCE(${role}, role),
+          "classId" = ${classId !== undefined ? classId : sql`"classId"`},
+          "isActive" = COALESCE(${isActive}, "isActive"),
+          password = ${hashed},
+          "updatedAt" = NOW()
+        WHERE id = ${id}
+      `;
+    } else {
+      await sql`
+        UPDATE users SET
+          username = COALESCE(${username}, username),
+          email = COALESCE(${email}, email),
+          "fullName" = COALESCE(${fullName}, "fullName"),
+          role = COALESCE(${role}, role),
+          "classId" = ${classId !== undefined ? classId : sql`"classId"`},
+          "isActive" = COALESCE(${isActive}, "isActive"),
+          "updatedAt" = NOW()
+        WHERE id = ${id}
+      `;
+    }
+
+    const rows = await sql`SELECT id, username, email, "fullName", role, "classId", "isActive" FROM users WHERE id = ${id}`;
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.delete('/users/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const rows = await sql`SELECT id FROM users WHERE id = ${id}`;
+    if (rows.length === 0) return c.json({ message: 'មិនឃើញអ្នកប្រើប្រាស់' }, 404);
+    await sql`DELETE FROM users WHERE id = ${id}`;
+    return c.json({ message: 'លុបអ្នកប្រើប្រាស់បានជោគជ័យ' });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// SUBJECTS
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/subjects', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`SELECT * FROM subjects ORDER BY "createdAt" DESC`;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/subjects/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`SELECT * FROM subjects WHERE id = ${c.req.param('id')}`;
+    if (rows.length === 0) return c.json({ message: 'មិនឃើញមុខវិជ្ជា' }, 404);
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.post('/subjects', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { name, description, teacherId, isActive } = await c.req.json();
+    if (!name) return c.json({ message: 'ឈ្មោះមុខវិជ្ជាត្រូវបានទាមទារ' }, 400);
+
+    const ex = await sql`SELECT id FROM subjects WHERE name = ${name}`;
+    if (ex.length > 0) return c.json({ message: 'មុខវិជ្ជានេះមានរួចហើយ' }, 400);
+
+    const rows = await sql`
+      INSERT INTO subjects (name, description, "teacherId", "isActive", "createdAt", "updatedAt")
+      VALUES (${name}, ${description || ''}, ${teacherId || null}, ${isActive !== false}, NOW(), NOW())
+      RETURNING *
+    `;
+    return c.json(rows[0], 201);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.put('/subjects/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const { name, description, teacherId, isActive } = await c.req.json();
+
+    const ex = await sql`SELECT id FROM subjects WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញមុខវិជ្ជា' }, 404);
+
+    await sql`
+      UPDATE subjects SET
+        name = COALESCE(${name}, name),
+        description = COALESCE(${description}, description),
+        "teacherId" = COALESCE(${teacherId}, "teacherId"),
+        "isActive" = COALESCE(${isActive}, "isActive"),
+        "updatedAt" = NOW()
+      WHERE id = ${id}
+    `;
+    const rows = await sql`SELECT * FROM subjects WHERE id = ${id}`;
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.delete('/subjects/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const ex = await sql`SELECT id FROM subjects WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញមុខវិជ្ជា' }, 404);
+    await sql`DELETE FROM subjects WHERE id = ${id}`;
+    return c.json({ message: 'លុបមុខវិជ្ជាបានជោគជ័យ' });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// QUESTIONS
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/questions', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { subjectId, difficulty, search } = c.req.query();
+
+    let rows;
+    if (subjectId && difficulty && search) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q."subjectId" = ${subjectId} AND q.difficulty = ${difficulty} AND q."questionText" ILIKE ${'%' + search + '%'} ORDER BY q."createdAt" DESC`;
+    } else if (subjectId && difficulty) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q."subjectId" = ${subjectId} AND q.difficulty = ${difficulty} ORDER BY q."createdAt" DESC`;
+    } else if (subjectId && search) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q."subjectId" = ${subjectId} AND q."questionText" ILIKE ${'%' + search + '%'} ORDER BY q."createdAt" DESC`;
+    } else if (difficulty && search) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q.difficulty = ${difficulty} AND q."questionText" ILIKE ${'%' + search + '%'} ORDER BY q."createdAt" DESC`;
+    } else if (subjectId) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q."subjectId" = ${subjectId} ORDER BY q."createdAt" DESC`;
+    } else if (difficulty) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q.difficulty = ${difficulty} ORDER BY q."createdAt" DESC`;
+    } else if (search) {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id WHERE q."questionText" ILIKE ${'%' + search + '%'} ORDER BY q."createdAt" DESC`;
+    } else {
+      rows = await sql`SELECT q.*, s.name as "subjectName" FROM questions q LEFT JOIN subjects s ON q."subjectId" = s.id ORDER BY q."createdAt" DESC`;
+    }
+
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/questions/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`SELECT * FROM questions WHERE id = ${c.req.param('id')}`;
+    if (rows.length === 0) return c.json({ message: 'មិនឃើញសំណួរ' }, 404);
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.post('/questions', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { subjectId, questionText, option_a, option_b, option_c, option_d, correctAnswer, explanation, difficulty, points, imageUrl } = await c.req.json();
+
+    if (!subjectId) return c.json({ message: 'សូមជ្រើសរើសមុខវិជ្ជា' }, 400);
+    if (!questionText) return c.json({ message: 'សូមបញ្ចូលសំណួរ' }, 400);
+    if (!option_a || !option_b || !option_c || !option_d) return c.json({ message: 'សូមបញ្ចូលជម្រើសទាំងអស់' }, 400);
+    if (!correctAnswer) return c.json({ message: 'សូមជ្រើសរើសចម្លើយត្រឹមត្រូវ' }, 400);
+
+    const rows = await sql`
+      INSERT INTO questions ("subjectId", "questionText", option_a, option_b, option_c, option_d, "correctAnswer", explanation, difficulty, points, "imageUrl", "createdAt", "updatedAt")
+      VALUES (${parseInt(subjectId)}, ${questionText}, ${option_a}, ${option_b}, ${option_c}, ${option_d}, ${correctAnswer.toLowerCase()}, ${explanation || ''}, ${difficulty || 'medium'}, ${points || 1}, ${imageUrl || null}, NOW(), NOW())
+      RETURNING *
+    `;
+    return c.json(rows[0], 201);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.put('/questions/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const { subjectId, questionText, option_a, option_b, option_c, option_d, correctAnswer, explanation, difficulty, points, imageUrl } = body;
+
+    const ex = await sql`SELECT id FROM questions WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញសំណួរ' }, 404);
+
+    await sql`
+      UPDATE questions SET
+        "subjectId" = COALESCE(${subjectId ? parseInt(subjectId) : null}, "subjectId"),
+        "questionText" = COALESCE(${questionText}, "questionText"),
+        option_a = COALESCE(${option_a}, option_a),
+        option_b = COALESCE(${option_b}, option_b),
+        option_c = COALESCE(${option_c}, option_c),
+        option_d = COALESCE(${option_d}, option_d),
+        "correctAnswer" = COALESCE(${correctAnswer ? correctAnswer.toLowerCase() : null}, "correctAnswer"),
+        explanation = COALESCE(${explanation}, explanation),
+        difficulty = COALESCE(${difficulty}, difficulty),
+        points = COALESCE(${points}, points),
+        "imageUrl" = ${imageUrl !== undefined ? imageUrl : sql`"imageUrl"`},
+        "updatedAt" = NOW()
+      WHERE id = ${id}
+    `;
+    const rows = await sql`SELECT * FROM questions WHERE id = ${id}`;
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.delete('/questions/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const ex = await sql`SELECT id FROM questions WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញសំណួរ' }, 404);
+    await sql`DELETE FROM questions WHERE id = ${id}`;
+    return c.json({ message: 'លុបសំណួរបានជោគជ័យ' });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// EXAMS
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/exams', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT e.*, s.name as "subjectName"
+      FROM exams e
+      LEFT JOIN subjects s ON e."subjectId" = s.id
+      ORDER BY e."createdAt" DESC
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/exams/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const exams = await sql`
+      SELECT e.*, s.name as "subjectName"
+      FROM exams e
+      LEFT JOIN subjects s ON e."subjectId" = s.id
+      WHERE e.id = ${id}
+    `;
+    if (exams.length === 0) return c.json({ message: 'មិនឃើញការប្រឡង' }, 404);
+
+    const questions = await sql`
+      SELECT q.*, eq."order"
+      FROM exam_questions eq
+      LEFT JOIN questions q ON eq."questionId" = q.id
+      WHERE eq."examId" = ${id}
+      ORDER BY eq."order" ASC
+    `;
+    return c.json({ ...exams[0], questions });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.post('/exams', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { title, subjectId, description, duration, startDate, endDate, questionIds, numberOfQuestions } = await c.req.json();
+
+    if (!title) return c.json({ message: 'ត្រូវការចំណងជើងប្រឡង' }, 400);
+    if (!subjectId) return c.json({ message: 'ត្រូវការមុខវិជ្ជា' }, 400);
+    if (!duration) return c.json({ message: 'ត្រូវការរយៈពេល' }, 400);
+    if (!startDate) return c.json({ message: 'ត្រូវការថ្ងៃចាប់ផ្តើម' }, 400);
+    if (!endDate) return c.json({ message: 'ត្រូវការថ្ងៃបញ្ចប់' }, 400);
+
+    let totalPoints = 0;
+    let totalQuestions = 0;
+    let finalQuestionIds = [];
+
+    if (numberOfQuestions && numberOfQuestions > 0) {
+      // Random mode
+      const available = await sql`
+        SELECT id, points FROM questions WHERE "subjectId" = ${subjectId} ORDER BY random() LIMIT ${numberOfQuestions}
+      `;
+      finalQuestionIds = available.map(q => q.id);
+      totalQuestions = numberOfQuestions;
+      totalPoints = numberOfQuestions;
+    } else if (questionIds && questionIds.length > 0) {
+      finalQuestionIds = questionIds;
+      const pts = await sql`SELECT SUM(points) as total FROM questions WHERE id = ANY(${finalQuestionIds})`;
+      totalPoints = parseInt(pts[0]?.total || finalQuestionIds.length);
+      totalQuestions = finalQuestionIds.length;
+    } else {
+      return c.json({ message: 'ត្រូវការសំណួរ' }, 400);
+    }
+
+    const exams = await sql`
+      INSERT INTO exams (title, "subjectId", description, duration, "startDate", "endDate", "totalPoints", "totalQuestions", "numberOfQuestions", "isActive", "createdAt", "updatedAt")
+      VALUES (${title}, ${subjectId}, ${description || ''}, ${duration}, ${startDate}, ${endDate}, ${totalPoints}, ${totalQuestions}, ${numberOfQuestions || 0}, TRUE, NOW(), NOW())
+      RETURNING *
+    `;
+    const exam = exams[0];
+
+    // Insert exam_questions
+    for (let i = 0; i < finalQuestionIds.length; i++) {
+      await sql`
+        INSERT INTO exam_questions ("examId", "questionId", "order", "createdAt", "updatedAt")
+        VALUES (${exam.id}, ${finalQuestionIds[i]}, ${i + 1}, NOW(), NOW())
+      `;
+    }
+
+    return c.json({ ...exam, questions: finalQuestionIds }, 201);
+  } catch (e) {
+    console.error('createExam error:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
+adminRouter.put('/exams/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const { title, description, duration, startDate, endDate, isActive } = await c.req.json();
+
+    const ex = await sql`SELECT id FROM exams WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញការប្រឡង' }, 404);
+
+    await sql`
+      UPDATE exams SET
+        title = COALESCE(${title}, title),
+        description = COALESCE(${description}, description),
+        duration = COALESCE(${duration}, duration),
+        "startDate" = COALESCE(${startDate}, "startDate"),
+        "endDate" = COALESCE(${endDate}, "endDate"),
+        "isActive" = COALESCE(${isActive}, "isActive"),
+        "updatedAt" = NOW()
+      WHERE id = ${id}
+    `;
+    const rows = await sql`SELECT e.*, s.name as "subjectName" FROM exams e LEFT JOIN subjects s ON e."subjectId" = s.id WHERE e.id = ${id}`;
+    return c.json(rows[0]);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.delete('/exams/:id', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const id = c.req.param('id');
+    const ex = await sql`SELECT id FROM exams WHERE id = ${id}`;
+    if (ex.length === 0) return c.json({ message: 'មិនឃើញការប្រឡង' }, 404);
+    await sql`DELETE FROM exam_questions WHERE "examId" = ${id}`;
+    await sql`DELETE FROM exams WHERE id = ${id}`;
+    return c.json({ message: 'លុបការប្រឡងបានជោគជ័យ' });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// CLASS-SUBJECT MANAGEMENT
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/classes-subjects', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const classes = await sql`SELECT id, name FROM classes ORDER BY name ASC`;
+    const result = [];
+    for (const cls of classes) {
+      const subjects = await sql`
+        SELECT s.* FROM subjects s
+        JOIN class_subjects cs ON cs."subjectId" = s.id
+        WHERE cs."classId" = ${cls.id}
+      `;
+      result.push({ ...cls, Subjects: subjects });
+    }
+    return c.json(result);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/classes/:classId/subjects', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const classId = c.req.param('classId');
+    const cls = await sql`SELECT id FROM classes WHERE id = ${classId}`;
+    if (cls.length === 0) return c.json({ message: 'ថ្នាក់មិនមាន' }, 404);
+
+    const subjects = await sql`
+      SELECT s.* FROM subjects s
+      JOIN class_subjects cs ON cs."subjectId" = s.id
+      WHERE cs."classId" = ${classId}
+    `;
+    return c.json(subjects);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.put('/classes/:classId/subjects', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const classId = c.req.param('classId');
+    const { subjectIds } = await c.req.json();
+
+    const cls = await sql`SELECT id FROM classes WHERE id = ${classId}`;
+    if (cls.length === 0) return c.json({ message: 'ថ្នាក់មិនមាន' }, 404);
+
+    // Delete existing assignments
+    await sql`DELETE FROM class_subjects WHERE "classId" = ${classId}`;
+
+    // Insert new ones
+    for (const sid of (subjectIds || [])) {
+      await sql`
+        INSERT INTO class_subjects ("classId", "subjectId", "createdAt", "updatedAt")
+        VALUES (${classId}, ${sid}, NOW(), NOW())
+        ON CONFLICT DO NOTHING
+      `;
+    }
+    return c.json({ message: 'បានកំណត់មុខវិជ្ជាដល់ថ្នាក់ដោយជោគជ័យ' });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// REPORTS
+// ═══════════════════════════════════════════════════════════════
+
+adminRouter.get('/reports/statistics', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const [students, teachers, subjects, questions, exams, completed, avg] = await Promise.all([
+      sql`SELECT COUNT(*) as count FROM users WHERE role = 'student'`,
+      sql`SELECT COUNT(*) as count FROM users WHERE role = 'teacher'`,
+      sql`SELECT COUNT(*) as count FROM subjects WHERE "isActive" = TRUE`,
+      sql`SELECT COUNT(*) as count FROM questions`,
+      sql`SELECT COUNT(*) as count FROM exams`,
+      sql`SELECT COUNT(*) as count FROM exam_results WHERE status = 'completed'`,
+      sql`SELECT AVG(percentage) as average FROM exam_results WHERE status = 'completed'`
+    ]);
+    return c.json({
+      totalStudents:       parseInt(students[0]?.count  || 0),
+      totalTeachers:       parseInt(teachers[0]?.count  || 0),
+      totalSubjects:       parseInt(subjects[0]?.count  || 0),
+      totalQuestions:      parseInt(questions[0]?.count || 0),
+      totalExams:          parseInt(exams[0]?.count     || 0),
+      totalCompletedExams: parseInt(completed[0]?.count || 0),
+      averageScore: parseFloat(avg[0]?.average || 0).toFixed(2)
+    });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/class-statistics', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const studentStats = await sql`
+      SELECT c.id AS "classId", c.name AS "className", COUNT(u.id) AS "totalStudents"
+      FROM classes c
+      LEFT JOIN users u ON u."classId" = c.id AND u.role = 'student'
+      GROUP BY c.id, c.name ORDER BY c.name ASC
+    `;
+    const subjectStats = await sql`
+      SELECT cs."classId", string_agg(s.name, ', ' ORDER BY s.name) AS subjects
+      FROM class_subjects cs
+      JOIN subjects s ON cs."subjectId" = s.id
+      GROUP BY cs."classId"
+    `;
+    const examStats = await sql`
+      SELECT u."classId",
+        COUNT(DISTINCT er.id) AS "totalExams",
+        COUNT(DISTINCT er."studentId") AS "studentsExamined",
+        SUM(CASE WHEN er.percentage >= 70 THEN 1 ELSE 0 END) AS passed,
+        SUM(CASE WHEN er.percentage >= 50 AND er.percentage < 70 THEN 1 ELSE 0 END) AS average,
+        SUM(CASE WHEN er.percentage < 50 THEN 1 ELSE 0 END) AS failed,
+        ROUND(AVG(er.percentage), 1) AS "avgScore"
+      FROM exam_results er
+      JOIN users u ON er."studentId" = u.id
+      WHERE er.status = 'completed' AND u."classId" IS NOT NULL
+      GROUP BY u."classId"
+    `;
+    const upcomingExams = await sql`
+      SELECT cs."classId", e.title, e."startDate", e."endDate", s.name AS "subjectName"
+      FROM exams e
+      JOIN subjects s ON e."subjectId" = s.id
+      JOIN class_subjects cs ON cs."subjectId" = s.id
+      WHERE e."isActive" = TRUE AND e."endDate" >= NOW()
+      ORDER BY e."startDate" ASC
+    `;
+
+    const subjectMap = {};
+    for (const s of subjectStats) subjectMap[s.classId] = s.subjects;
+    const examMap = {};
+    for (const e of examStats) examMap[e.classId] = e;
+    const upcomingMap = {};
+    for (const u of upcomingExams) {
+      if (!upcomingMap[u.classId]) upcomingMap[u.classId] = [];
+      upcomingMap[u.classId].push(u);
+    }
+
+    const result = studentStats.map(cls => ({
+      ...cls,
+      subjects: subjectMap[cls.classId] || '',
+      ...(examMap[cls.classId] || {}),
+      upcomingExams: upcomingMap[cls.classId] || []
+    }));
+
+    return c.json(result);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/exam-results', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT er.*, u."fullName" as "studentName", u.email as "studentEmail",
+             c.name as "className", e.title as "examTitle", e."totalPoints"
+      FROM exam_results er
+      JOIN users u ON er."studentId" = u.id
+      LEFT JOIN classes c ON u."classId" = c.id
+      JOIN exams e ON er."examId" = e.id
+      ORDER BY er."submittedAt" DESC
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/student-performance', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT u.id, u."fullName", u.email, c.name as "className",
+             COUNT(er.id) as "totalExamsTaken",
+             SUM(er."totalScore") as "totalScore",
+             SUM(e."totalPoints") as "totalPossible",
+             AVG(er.percentage) as "averagePercentage"
+      FROM users u
+      LEFT JOIN classes c ON u."classId" = c.id
+      LEFT JOIN exam_results er ON u.id = er."studentId" AND er.status = 'completed'
+      LEFT JOIN exams e ON er."examId" = e.id
+      WHERE u.role = 'student'
+      GROUP BY u.id, u."fullName", u.email, c.name
+      ORDER BY "averagePercentage" DESC
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/subject-performance', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT s.id, s.name as "subjectName",
+             COUNT(DISTINCT er.id) as "totalExams",
+             COUNT(DISTINCT er."studentId") as "totalStudents",
+             AVG(er.percentage) as "averageScore"
+      FROM subjects s
+      LEFT JOIN exams e ON s.id = e."subjectId"
+      LEFT JOIN exam_results er ON e.id = er."examId" AND er.status = 'completed'
+      GROUP BY s.id, s.name
+      ORDER BY "averageScore" DESC
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/exam-analytics', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT e.id, e.title, s.name as "subjectName",
+             COUNT(er.id) as "totalAttempts",
+             AVG(er.percentage) as "averageScore",
+             MAX(er.percentage) as "highestScore",
+             MIN(er.percentage) as "lowestScore"
+      FROM exams e
+      LEFT JOIN subjects s ON e."subjectId" = s.id
+      LEFT JOIN exam_results er ON e.id = er."examId" AND er.status = 'completed'
+      GROUP BY e.id, e.title, s.name
+      ORDER BY "totalAttempts" DESC
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/top-students', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT u.id, u."fullName", u.email, c.name as "className",
+             AVG(er.percentage) as "averageScore",
+             COUNT(er.id) as "totalExams"
+      FROM users u
+      LEFT JOIN classes c ON u."classId" = c.id
+      JOIN exam_results er ON u.id = er."studentId" AND er.status = 'completed'
+      WHERE u.role = 'student'
+      GROUP BY u.id, u."fullName", u.email, c.name
+      ORDER BY "averageScore" DESC
+      LIMIT 10
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+adminRouter.get('/reports/recent-activities', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`
+      SELECT er.id, er.percentage, er."submittedAt", er.status,
+             u."fullName" as "studentName",
+             e.title as "examTitle"
+      FROM exam_results er
+      JOIN users u ON er."studentId" = u.id
+      JOIN exams e ON er."examId" = e.id
+      ORDER BY er."submittedAt" DESC
+      LIMIT 20
+    `;
+    return c.json(rows);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// EXPORT (Excel via SheetJS, PDF via pdf-lib)
+// ═══════════════════════════════════════════════════════════════
+
+// ── Export Exam Results (Excel) ───────────────────────────────
+adminRouter.get('/export/exam-results', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { examId } = c.req.query();
+
+    let results;
+    if (examId) {
+      results = await sql`
+        SELECT er.*, u."fullName" as "studentName", u.email as "studentEmail",
+               c.name as "className", e.title as "examTitle", e."totalPoints"
+        FROM exam_results er
+        JOIN users u ON er."studentId" = u.id
+        LEFT JOIN classes c ON u."classId" = c.id
+        JOIN exams e ON er."examId" = e.id
+        WHERE er."examId" = ${examId}
+        ORDER BY er."submittedAt" DESC
+      `;
+    } else {
+      results = await sql`
+        SELECT er.*, u."fullName" as "studentName", u.email as "studentEmail",
+               c.name as "className", e.title as "examTitle", e."totalPoints"
+        FROM exam_results er
+        JOIN users u ON er."studentId" = u.id
+        LEFT JOIN classes c ON u."classId" = c.id
+        JOIN exams e ON er."examId" = e.id
+        ORDER BY er."submittedAt" DESC
+      `;
+    }
+
+    const { utils, write } = await import('xlsx');
+    const wsData = [
+      ['លេខរៀង', 'ឈ្មោះសិស្ស', 'អ៊ីមែល', 'ថ្នាក់', 'ការប្រឡង', 'ពិន្ទុ', 'ពិន្ទុសរុប', 'ភាគរយ', 'លទ្ធផល', 'ថ្ងៃប្រឡង'],
+      ...results.map((r, i) => {
+        const pct = parseFloat(r.percentage).toFixed(2);
+        const status = pct >= 70 ? 'ជាប់' : pct >= 50 ? 'មធ្យម' : 'ធ្លាក់';
+        return [i + 1, r.studentName, r.studentEmail, r.className || '—', r.examTitle, r.totalScore, r.totalPoints, `${pct}%`, status, new Date(r.submittedAt).toLocaleString('km-KH')];
+      })
+    ];
+
+    const wb = utils.book_new();
+    const ws = utils.aoa_to_sheet(wsData);
+    utils.book_append_sheet(wb, ws, 'លទ្ធផលប្រឡង');
+    const buf = write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    return new Response(buf, {
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename=exam_results_${Date.now()}.xlsx`
+      }
+    });
+  } catch (e) {
+    console.error('Export exam results error:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
+// ── Export Student Performance (Excel) ────────────────────────
+adminRouter.get('/export/student-performance', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const results = await sql`
+      SELECT u.id, u."fullName", u.email, c.name as "className",
+             COUNT(er.id) as "totalExamsTaken",
+             SUM(er."totalScore") as "totalScore",
+             SUM(e."totalPoints") as "totalPossible",
+             AVG(er.percentage) as "averagePercentage"
+      FROM users u
+      LEFT JOIN classes c ON u."classId" = c.id
+      LEFT JOIN exam_results er ON u.id = er."studentId" AND er.status = 'completed'
+      LEFT JOIN exams e ON er."examId" = e.id
+      WHERE u.role = 'student'
+      GROUP BY u.id, u."fullName", u.email, c.name
+      ORDER BY "averagePercentage" DESC
+    `;
+
+    const { utils, write } = await import('xlsx');
+    const wsData = [
+      ['លេខរៀង', 'ឈ្មោះសិស្ស', 'អ៊ីមែល', 'ថ្នាក់', 'ចំនួនប្រឡង', 'ពិន្ទុសរុប', 'ពិន្ទុអាចបាន', 'មធ្យមភាគរយ', 'កម្រិត'],
+      ...results.map((s, i) => {
+        const avg = parseFloat(s.averagePercentage) || 0;
+        const level = avg >= 70 ? 'ពូកែ' : avg >= 50 ? 'ល្អ' : 'ត្រូវការកែលម្អ';
+        return [i + 1, s.fullName, s.email, s.className || '—', s.totalExamsTaken || 0, s.totalScore || 0, s.totalPossible || 0, `${avg.toFixed(2)}%`, level];
+      })
+    ];
+
+    const wb = utils.book_new();
+    utils.book_append_sheet(wb, utils.aoa_to_sheet(wsData), 'ដំណើរការសិស្ស');
+    const buf = write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    return new Response(buf, {
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename=student_performance_${Date.now()}.xlsx`
+      }
+    });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ── Export Subject Performance (Excel) ────────────────────────
+adminRouter.get('/export/subject-performance', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const results = await sql`
+      SELECT s.id, s.name as "subjectName",
+             COUNT(DISTINCT er.id) as "totalExams",
+             COUNT(DISTINCT er."studentId") as "totalStudents",
+             AVG(er.percentage) as "averageScore"
+      FROM subjects s
+      LEFT JOIN exams e ON s.id = e."subjectId"
+      LEFT JOIN exam_results er ON e.id = er."examId" AND er.status = 'completed'
+      GROUP BY s.id, s.name
+      ORDER BY "averageScore" DESC
+    `;
+
+    const { utils, write } = await import('xlsx');
+    const wsData = [
+      ['លេខរៀង', 'មុខវិជ្ជា', 'ចំនួនការប្រឡង', 'ចំនួនសិស្ស', 'ពិន្ទុមធ្យម'],
+      ...results.map((s, i) => [i + 1, s.subjectName, s.totalExams || 0, s.totalStudents || 0, `${(parseFloat(s.averageScore) || 0).toFixed(2)}%`])
+    ];
+
+    const wb = utils.book_new();
+    utils.book_append_sheet(wb, utils.aoa_to_sheet(wsData), 'ដំណើរការមុខវិជ្ជា');
+    const buf = write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    return new Response(buf, {
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename=subject_performance_${Date.now()}.xlsx`
+      }
+    });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ── Export Result as PDF ───────────────────────────────────────
+// NOTE: pdf-lib doesn't support complex Khmer font rendering well.
+// We return JSON data for the frontend to render/print instead.
+// For full PDF with Khmer, we'd need a headless browser — not feasible in Workers.
+adminRouter.get('/export/result/:resultId/pdf', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const resultId = c.req.param('resultId');
+
+    const result = await sql`
+      SELECT er.*,
+             u."fullName" as "studentName", u.email as "studentEmail", u.username,
+             c.name as "className",
+             e.title as "examTitle", e."totalPoints", e.duration,
+             s.name as "subjectName"
+      FROM exam_results er
+      JOIN users u ON er."studentId" = u.id
+      LEFT JOIN classes c ON u."classId" = c.id
+      JOIN exams e ON er."examId" = e.id
+      JOIN subjects s ON e."subjectId" = s.id
+      WHERE er.id = ${resultId}
+    `;
+
+    if (!result || result.length === 0) return c.json({ message: 'Result not found' }, 404);
+
+    const answers = await sql`
+      SELECT sa."selectedOption", sa."isCorrect", sa."pointsEarned",
+             q."questionText", q."correctAnswer", q.points,
+             q.option_a, q.option_b, q.option_c, q.option_d
+      FROM student_answers sa
+      JOIN questions q ON sa."questionId" = q.id
+      WHERE sa."resultId" = ${resultId}
+      ORDER BY sa.id ASC
+    `;
+
+    // Return JSON — frontend renders/prints as PDF
+    return c.json({ result: result[0], answers });
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+export default adminRouter;
+
