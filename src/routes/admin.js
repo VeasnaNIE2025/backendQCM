@@ -903,5 +903,45 @@ adminRouter.get('/export/result/:resultId/pdf', async (c) => {
   } catch (e) { return c.json({ message: e.message }, 500); }
 });
 
+// ═══════════════════════════════════════════════════════════════
+// SYSTEM SETTINGS (ការកំណត់ប្រព័ន្ធ)
+// ═══════════════════════════════════════════════════════════════
+
+// ── GET /api/admin/settings/registration — ពិនិត្យស្ថានភាពចុះឈ្មោះ ─
+adminRouter.get('/settings/registration', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`SELECT value FROM system_settings WHERE key = 'allow_registration'`;
+    const allow = rows.length > 0 ? rows[0].value === 'true' : true;
+    return c.json({ allowRegistration: allow });
+  } catch (e) {
+    console.error('Error fetching registration setting:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
+// ── PUT /api/admin/settings/registration — បើក ឬ បិទការចុះឈ្មោះ ──
+adminRouter.put('/settings/registration', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const { allowRegistration } = await c.req.json();
+    const val = allowRegistration ? 'true' : 'false';
+
+    await sql`
+      INSERT INTO system_settings (key, value, "updatedAt")
+      VALUES ('allow_registration', ${val}, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = ${val}, "updatedAt" = NOW()
+    `;
+
+    return c.json({
+      allowRegistration: !!allowRegistration,
+      message: allowRegistration ? 'បានបើកការចុះឈ្មោះសិស្សដោយជោគជ័យ' : 'បានបិទការចុះឈ្មោះសិស្សដោយជោគជ័យ'
+    });
+  } catch (e) {
+    console.error('Error updating registration setting:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
 export default adminRouter;
 

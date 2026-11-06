@@ -39,11 +39,33 @@ async function generateToken(payload, secret, expiresInDays = 30) {
 // we still verify via bcryptjs (nodejs_compat).
 import bcryptjs from 'bcryptjs';
 
+// ── GET /api/auth/registration-status ─────────────────────────
+// ✅ Public endpoint — ពិនិត្យមើលថាតើការចុះឈ្មោះបើក ឬបិទ
+auth.get('/registration-status', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const rows = await sql`SELECT value FROM system_settings WHERE key = 'allow_registration'`;
+    const allow = rows.length > 0 ? rows[0].value === 'true' : true;
+    return c.json({ allowRegistration: allow });
+  } catch (error) {
+    console.error('Registration status error:', error);
+    return c.json({ allowRegistration: true });
+  }
+});
+
 // ── POST /api/auth/register ────────────────────────────────────
 auth.post('/register', async (c) => {
   try {
-    const { username, email, password, fullName, role, classId } = await c.req.json();
     const sql = getSQL(c.env);
+
+    // ០. ពិនិត្យស្ថានភាពការចុះឈ្មោះ (បើក ឬ បិទ)
+    const settingRows = await sql`SELECT value FROM system_settings WHERE key = 'allow_registration'`;
+    const isAllowed = settingRows.length > 0 ? settingRows[0].value === 'true' : true;
+    if (!isAllowed) {
+      return c.json({ message: 'ការចុះឈ្មោះត្រូវបានបិទបណ្តោះអាសន្នដោយអ្នកគ្រប់គ្រង' }, 403);
+    }
+
+    const { username, email, password, fullName, role, classId } = await c.req.json();
 
     // ១. ពិនិត្យ user ដដែល
     const existing = await sql`
