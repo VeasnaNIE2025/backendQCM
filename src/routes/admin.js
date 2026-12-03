@@ -324,9 +324,22 @@ adminRouter.post('/users/import', async (c) => {
       }
     }
 
+    // ✅ ភ្ជាប់ព័ត៌មានជួរដើម (username/email/fullName) ទៅ error ដើម្បីដឹងច្បាស់ថាបាត់សិស្សណា
+    const failedRows = results.errors.map(err => {
+      const raw = rows[err.row - 2] || {};
+      return {
+        row: err.row,
+        username: String(raw.username ?? '').trim(),
+        email: String(raw.email ?? '').trim(),
+        fullName: String(raw.fullName ?? '').trim(),
+        error: err.error,
+      };
+    });
+
     return c.json({
-      message: `បានបញ្ចូលជោគជ័យ ${results.success.length} នាក់, បរាជ័យ ${results.errors.length}`,
-      details: results
+      message: `បានបញ្ចូលជោគជ័យ ${results.success.length} នាក់, បរាជ័យ ${failedRows.length}`,
+      totalRows: rows.length,
+      details: { success: results.success, errors: failedRows }
     });
   } catch (e) {
     console.error('Import users error:', e);
@@ -900,6 +913,40 @@ adminRouter.get('/reports/class-statistics', async (c) => {
     }));
 
     return c.json(result);
+  } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ── 🎓 GET /reports/class-students — បញ្ជីសិស្សតាមថ្នាក់ (ត្រួតពិនិត្យពេល import) ──
+adminRouter.get('/reports/class-students', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const [classRows, students] = await Promise.all([
+      sql`
+        SELECT c.id, c.name,
+               COUNT(u.id) FILTER (WHERE u.role = 'student') AS "totalStudents"
+        FROM classes c
+        LEFT JOIN users u ON u."classId" = c.id
+        GROUP BY c.id, c.name
+        ORDER BY c.name ASC
+      `,
+      sql`
+        SELECT id, username, email, "fullName", "classId", "isActive", "createdAt"
+        FROM users
+        WHERE role = 'student'
+        ORDER BY "classId" ASC NULLS FIRST, "fullName" ASC
+      `,
+    ]);
+
+    return c.json({
+      classes: classRows.map(cls => ({
+        id: cls.id,
+        name: cls.name,
+        totalStudents: Number(cls.totalStudents || 0),
+      })),
+      students,
+      totalStudents: students.length,
+      noClass: students.filter(s => !s.classId).length,
+    });
   } catch (e) { return c.json({ message: e.message }, 500); }
 });
 
