@@ -162,11 +162,27 @@ adminRouter.post('/users/import', async (c) => {
 
     const rows = utils.sheet_to_json(sheet, { defval: '' });
     if (rows.length === 0) return c.json({ message: 'មិនមានទិន្នន័យក្នុងឯកសារ' }, 400);
-    if (rows.length > 500) {
-      return c.json({ message: 'អាច import បានត្រឹម 500 ជួរក្នុងមួយដង សូមបំបែកឯកសារ' }, 400);
+    if (rows.length > 300) {
+      return c.json({ message: 'អាច import បានត្រឹម 300 ជួរក្នុងមួយដង សូមបំបែកឯកសារ' }, 400);
     }
 
+    // ── ទាញទិន្នន័យទាំងអស់ក្នុង 2 queries ប៉ុណ្ណោះ ─────────────
+    // Cloudflare Workers កំណត់ចំនួន subrequest ក្នុង ១ invocation (~50)
+    // ដូច្នេះមិនអាច query ក្នុងមួយជួរៗបានទេ (បើមិនដូច្នេះ ២០ ជួរ = ៦០ subrequests → error)
+    const [existingUsers, classRows] = await Promise.all([
+      sql`SELECT username, email FROM users`,
+      sql`SELECT id, name FROM classes`,
+    ]);
+
+    const takenUsernames = new Set(existingUsers.map(u => String(u.username || '').trim().toLowerCase()));
+    const takenEmails = new Set(existingUsers.map(u => String(u.email || '').trim().toLowerCase()));
+    const classIdSet = new Set(classRows.map(cls => cls.id));
+    const classIdByName = new Map(
+      classRows.map(cls => [String(cls.name || '').trim().toLowerCase(), cls.id])
+    );
+
     const results = { success: [], errors: [] };
+    const pending = []; // ជួរត្រឹមត្រូវ រង់ចាំ insert ជា batch តែម្តង
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -196,9 +212,10 @@ adminRouter.post('/users/import', async (c) => {
         continue;
       }
 
-      // ── Check duplicates ───────────────────────────────
-      const existing = await sql`SELECT id FROM users WHERE email = ${email} OR username = ${username}`;
-      if (existing.length > 0) {
+      // ── Check duplicates (in-memory, គ្មាន query) ──────
+      const usernameKey = username.toLowerCase();
+      const emailKey = email.toLowerCase();
+      if (takenUsernames.has(usernameKey) || takenEmails.has(emailKey)) {
         results.errors.push({ row: rowNumber, error: 'ឈ្មោះអ្នកប្រើ ឬ អ៊ីមែល មានរួចហើយ' });
         continue;
       }
@@ -213,37 +230,98 @@ adminRouter.post('/users/import', async (c) => {
             results.errors.push({ row: rowNumber, error: `classId "${rawClassId}" មិនត្រឹមត្រូវ` });
             continue;
           }
-          const found = await sql`SELECT id FROM classes WHERE id = ${cid}`;
-          if (found.length === 0) {
+          if (!classIdSet.has(cid)) {
             results.errors.push({ row: rowNumber, error: `classId "${rawClassId}" មិនមានក្នុងប្រព័ន្ធ` });
             continue;
           }
-          classId = found[0].id;
+          classId = cid;
         } else if (className) {
-          const found = await sql`SELECT id FROM classes WHERE name = ${className}`;
-          if (found.length === 0) {
+          const foundId = classIdByName.get(className.toLowerCase());
+          if (foundId === undefined) {
             results.errors.push({ row: rowNumber, error: `ថ្នាក់ "${className}" មិនមានក្នុងប្រព័ន្ធ` });
             continue;
           }
-          classId = found[0].id;
+          classId = foundId;
         }
         // classId = null បើ student មិនមានថ្នាក់ (អនុញ្ញាត)
       }
 
-      // ── Create user ────────────────────────────────────
-      const hashedPassword = await bcryptjs.hash(password, 10);
-      const isActive = !(
-        rawActive === 0 || rawActive === '0' || rawActive === false ||
-        String(rawActive).toLowerCase() === 'false'
-      );
+      // ── បន្ថែមទៅ batch (insert ក្រោយ loop) ─────────────
+      takenUsernames.add(usernameKey);
+      takenEmails.add(emailKey);
+      pending.push({
+        rowNumber,
+        username,
+        email,
+        password,
+        fullName,
+        role,
+        classId,
+        isActive: !(
+          rawActive === 0 || rawActive === '0' || rawActive === false ||
+          String(rawActive).toLowerCase() === 'false'
+        ),
+      });
+    }
 
-      const inserted = await sql`
-        INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
-        VALUES (${username}, ${email}, ${hashedPassword}, ${fullName}, ${role}, ${classId}, ${isActive}, NOW(), NOW())
-        RETURNING id
-      `;
+    // ── Hash ពាក្យសម្ងាត់ (cache: លេខសម្ងាត់ដូចគ្នា → hash តែម្តង) ──
+    const hashCache = new Map();
+    for (const item of pending) {
+      if (!hashCache.has(item.password)) {
+        hashCache.set(item.password, await bcryptjs.hash(item.password, 10));
+      }
+      item.hashedPassword = hashCache.get(item.password);
+    }
 
-      results.success.push({ row: rowNumber, id: inserted[0]?.id, username, email });
+    // ── Insert ទាំងអស់ក្នុង query តែមួយ (1 subrequest) ─────
+    if (pending.length > 0) {
+      const payload = JSON.stringify(pending.map(item => ({
+        username: item.username,
+        email: item.email,
+        password: item.hashedPassword,
+        fullName: item.fullName,
+        role: item.role,
+        classId: item.classId,
+        isActive: item.isActive,
+      })));
+
+      let inserted = [];
+      try {
+        inserted = await sql`
+          INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+          SELECT x.username, x.email, x.password, x."fullName", x.role, x."classId", x."isActive", NOW(), NOW()
+          FROM jsonb_to_recordset(${payload}::jsonb)
+            AS x(username text, email text, password text, "fullName" text, role text, "classId" int, "isActive" boolean)
+          RETURNING id, username
+        `;
+      } catch (batchError) {
+        // បើ batch បរាជ័យ (ឧ. duplicate កើតឡើងពីអ្នកផ្សេងក្នុងពេលតែមួយ) → សាកម្តងមួយជួរ
+        console.error('Batch insert failed, falling back to per-row:', batchError.message);
+        for (const item of pending) {
+          try {
+            const one = await sql`
+              INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+              VALUES (${item.username}, ${item.email}, ${item.hashedPassword}, ${item.fullName}, ${item.role}, ${item.classId}, ${item.isActive}, NOW(), NOW())
+              RETURNING id
+            `;
+            results.success.push({ row: item.rowNumber, id: one[0]?.id, username: item.username, email: item.email });
+          } catch (rowError) {
+            results.errors.push({ row: item.rowNumber, error: rowError.message });
+          }
+        }
+      }
+
+      if (inserted.length > 0) {
+        const idByUsername = new Map(inserted.map(u => [u.username, u.id]));
+        for (const item of pending) {
+          results.success.push({
+            row: item.rowNumber,
+            id: idByUsername.get(item.username),
+            username: item.username,
+            email: item.email,
+          });
+        }
+      }
     }
 
     return c.json({
