@@ -70,6 +70,192 @@ adminRouter.get('/users', async (c) => {
   } catch (e) { return c.json({ message: e.message }, 500); }
 });
 
+// ── 📥 GET /users/template — ទាញយក Excel Template សម្រាប់ import ──
+// ⚠️ ត្រូវដាក់មុន '/users/:id' ដើម្បីកុំឱ្យ "template" ត្រូវចាត់ទុកជា id
+adminRouter.get('/users/template', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const classes = await sql`SELECT id, name FROM classes ORDER BY name ASC`;
+    const sampleClassId = classes.length > 0 ? classes[0].id : '';
+
+    const { utils, write } = await import('xlsx');
+    const wb = utils.book_new();
+
+    // ── Sheet 1: Template ──────────────────────────────────
+    const wsTemplate = utils.aoa_to_sheet([
+      ['username', 'email', 'password', 'fullName', 'role', 'classId', 'isActive'],
+      ['student01', 'student01@school.com', '123456', 'សុខ វុទ្ធី', 'student', sampleClassId, 1],
+      ['teacher01', 'teacher01@school.com', '123456', 'គ្រូ សុភា', 'teacher', '', 1],
+    ]);
+    wsTemplate['!cols'] = [
+      { wch: 15 }, { wch: 26 }, { wch: 12 },
+      { wch: 22 }, { wch: 10 }, { wch: 10 }, { wch: 10 },
+    ];
+    utils.book_append_sheet(wb, wsTemplate, 'Template');
+
+    // ── Sheet 2: Classes Reference ─────────────────────────
+    const wsClasses = utils.aoa_to_sheet([
+      ['classId', 'ឈ្មោះថ្នាក់'],
+      ...classes.map(cls => [cls.id, cls.name]),
+    ]);
+    wsClasses['!cols'] = [{ wch: 10 }, { wch: 18 }];
+    utils.book_append_sheet(wb, wsClasses, 'Classes');
+
+    // ── Sheet 3: Instructions ──────────────────────────────
+    const wsGuide = utils.aoa_to_sheet([
+      ['ការណែនាំការបំពេញទិន្នន័យ'],
+      [''],
+      ['Column', 'ការណែនាំ', 'ចាំបាច់'],
+      ['username', 'ឈ្មោះអ្នកប្រើប្រាស់ (មិនអាចដូចគ្នា)', 'បាទ/ចាស'],
+      ['email', 'អ៊ីមែល (មិនអាចដូចគ្នា)', 'បាទ/ចាស'],
+      ['password', 'ពាក្យសម្ងាត់ (យ៉ាងតិច 6 តួ)', 'បាទ/ចាស'],
+      ['fullName', 'ឈ្មោះពេញ (ភាសាខ្មែរ ឬ អង់គ្លេស)', 'បាទ/ចាស'],
+      ['role', 'student / teacher / admin', 'បាទ/ចាស'],
+      ['classId', 'ID ថ្នាក់ (មើលក្នុង Sheet "Classes") — សម្រាប់ student ប៉ុណ្ណោះ', 'អត់'],
+      ['isActive', '1 = សកម្ម, 0 = បិទ', 'អត់ (default: 1)'],
+    ]);
+    wsGuide['!cols'] = [{ wch: 12 }, { wch: 55 }, { wch: 15 }];
+    utils.book_append_sheet(wb, wsGuide, 'ការណែនាំ');
+
+    // type 'array' → ArrayBuffer (Workers-safe, មិនត្រូវការ Buffer)
+    const buf = write(wb, { type: 'array', bookType: 'xlsx' });
+
+    return new Response(new Uint8Array(buf), {
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': 'attachment; filename=user_import_template.xlsx',
+        'Access-Control-Expose-Headers': 'Content-Disposition'
+      }
+    });
+  } catch (e) {
+    console.error('Download user template error:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
+// ── 📤 POST /users/import — Import អ្នកប្រើប្រាស់ពី Excel ──
+adminRouter.post('/users/import', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+
+    let file;
+    try {
+      const form = await c.req.formData();
+      file = form.get('file');
+    } catch {
+      return c.json({ message: 'សូមផ្ញើឯកសារជា multipart/form-data' }, 400);
+    }
+
+    if (!file || typeof file === 'string') {
+      return c.json({ message: 'សូមផ្ទុកឯកសារ Excel' }, 400);
+    }
+
+    const buffer = await file.arrayBuffer();
+    if (!buffer || buffer.byteLength === 0) {
+      return c.json({ message: 'ឯកសារទទេ សូមពិនិត្យឡើងវិញ' }, 400);
+    }
+
+    const { read, utils } = await import('xlsx');
+    const wb = read(new Uint8Array(buffer), { type: 'array' });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    if (!sheet) return c.json({ message: 'មិនឃើញ Sheet ក្នុងឯកសារ' }, 400);
+
+    const rows = utils.sheet_to_json(sheet, { defval: '' });
+    if (rows.length === 0) return c.json({ message: 'មិនមានទិន្នន័យក្នុងឯកសារ' }, 400);
+    if (rows.length > 500) {
+      return c.json({ message: 'អាច import បានត្រឹម 500 ជួរក្នុងមួយដង សូមបំបែកឯកសារ' }, 400);
+    }
+
+    const results = { success: [], errors: [] };
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowNumber = i + 2; // +2 ព្រោះជួរទី 1 ជា header
+
+      const username = String(row.username ?? '').trim();
+      const email = String(row.email ?? '').trim();
+      const password = String(row.password ?? '').trim();
+      const fullName = String(row.fullName ?? '').trim();
+      const roleInput = String(row.role ?? '').trim().toLowerCase();
+      const role = ['admin', 'teacher', 'student'].includes(roleInput) ? roleInput : 'student';
+      const rawClassId = row.classId;
+      const className = String(row.className ?? '').trim();
+      const rawActive = row.isActive;
+
+      // ── Validate required fields ───────────────────────
+      if (!username || !email || !password || !fullName) {
+        results.errors.push({ row: rowNumber, error: 'ខ្វះព័ត៌មានសំខាន់ (username, email, password, fullName)' });
+        continue;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        results.errors.push({ row: rowNumber, error: `អ៊ីមែល "${email}" មិនត្រឹមត្រូវ` });
+        continue;
+      }
+      if (password.length < 6) {
+        results.errors.push({ row: rowNumber, error: 'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច 6 តួ' });
+        continue;
+      }
+
+      // ── Check duplicates ───────────────────────────────
+      const existing = await sql`SELECT id FROM users WHERE email = ${email} OR username = ${username}`;
+      if (existing.length > 0) {
+        results.errors.push({ row: rowNumber, error: 'ឈ្មោះអ្នកប្រើ ឬ អ៊ីមែល មានរួចហើយ' });
+        continue;
+      }
+
+      // ── Resolve classId (classId ឬ className) ──────────
+      let classId = null;
+      if (role === 'student') {
+        const hasClassId = rawClassId !== '' && rawClassId !== null && rawClassId !== undefined;
+        if (hasClassId) {
+          const cid = Number(rawClassId);
+          if (!Number.isInteger(cid)) {
+            results.errors.push({ row: rowNumber, error: `classId "${rawClassId}" មិនត្រឹមត្រូវ` });
+            continue;
+          }
+          const found = await sql`SELECT id FROM classes WHERE id = ${cid}`;
+          if (found.length === 0) {
+            results.errors.push({ row: rowNumber, error: `classId "${rawClassId}" មិនមានក្នុងប្រព័ន្ធ` });
+            continue;
+          }
+          classId = found[0].id;
+        } else if (className) {
+          const found = await sql`SELECT id FROM classes WHERE name = ${className}`;
+          if (found.length === 0) {
+            results.errors.push({ row: rowNumber, error: `ថ្នាក់ "${className}" មិនមានក្នុងប្រព័ន្ធ` });
+            continue;
+          }
+          classId = found[0].id;
+        }
+        // classId = null បើ student មិនមានថ្នាក់ (អនុញ្ញាត)
+      }
+
+      // ── Create user ────────────────────────────────────
+      const hashedPassword = await bcryptjs.hash(password, 10);
+      const isActive = !(
+        rawActive === 0 || rawActive === '0' || rawActive === false ||
+        String(rawActive).toLowerCase() === 'false'
+      );
+
+      const inserted = await sql`
+        INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+        VALUES (${username}, ${email}, ${hashedPassword}, ${fullName}, ${role}, ${classId}, ${isActive}, NOW(), NOW())
+        RETURNING id
+      `;
+
+      results.success.push({ row: rowNumber, id: inserted[0]?.id, username, email });
+    }
+
+    return c.json({
+      message: `បានបញ្ចូលជោគជ័យ ${results.success.length} នាក់, បរាជ័យ ${results.errors.length}`,
+      details: results
+    });
+  } catch (e) {
+    console.error('Import users error:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
 adminRouter.get('/users/:id', async (c) => {
   try {
     const sql = getSQL(c.env);
@@ -508,8 +694,16 @@ adminRouter.get('/classes/:classId/subjects', async (c) => {
 adminRouter.put('/classes/:classId/subjects', async (c) => {
   try {
     const sql = getSQL(c.env);
-    const classId = c.req.param('classId');
-    const { subjectIds } = await c.req.json();
+    const classId = Number(c.req.param('classId'));
+    if (!Number.isInteger(classId)) {
+      return c.json({ message: 'classId មិនត្រឹមត្រូវ' }, 400);
+    }
+
+    const body = await c.req.json().catch(() => ({}));
+    // ✅ Dedupe + ត្រឹមត្រូវជា integer ប៉ុណ្ណោះ
+    const subjectIds = Array.isArray(body.subjectIds)
+      ? [...new Set(body.subjectIds.map(Number).filter(Number.isInteger))]
+      : [];
 
     const cls = await sql`SELECT id FROM classes WHERE id = ${classId}`;
     if (cls.length === 0) return c.json({ message: 'ថ្នាក់មិនមាន' }, 404);
@@ -518,16 +712,32 @@ adminRouter.put('/classes/:classId/subjects', async (c) => {
     await sql`DELETE FROM class_subjects WHERE "classId" = ${classId}`;
 
     // Insert new ones
-    for (const sid of (subjectIds || [])) {
+    // ⚠️ class_subjects មានតែ classId, subjectId, createdAt
+    //    (តារាងពិតមិនមាន "updatedAt" ទេ → បញ្ចូល "updatedAt" ធ្វើឱ្យ 500)
+    for (const sid of subjectIds) {
       await sql`
-        INSERT INTO class_subjects ("classId", "subjectId", "createdAt", "updatedAt")
-        VALUES (${classId}, ${sid}, NOW(), NOW())
+        INSERT INTO class_subjects ("classId", "subjectId")
+        SELECT ${classId}::int, ${sid}::int
+        WHERE EXISTS (SELECT 1 FROM subjects WHERE id = ${sid}::int)
         ON CONFLICT DO NOTHING
       `;
     }
-    return c.json({ message: 'បានកំណត់មុខវិជ្ជាដល់ថ្នាក់ដោយជោគជ័យ' });
-  } catch (e) { return c.json({ message: e.message }, 500); }
+
+    const saved = await sql`
+      SELECT "subjectId" FROM class_subjects WHERE "classId" = ${classId}
+    `;
+
+    return c.json({
+      message: 'បានកំណត់មុខវិជ្ជាដល់ថ្នាក់ដោយជោគជ័យ',
+      count: saved.length,
+      subjectIds: saved.map(r => r.subjectId)
+    });
+  } catch (e) {
+    console.error('Assign subjects error:', e);
+    return c.json({ message: e.message }, 500);
+  }
 });
+
 
 // ═══════════════════════════════════════════════════════════════
 // REPORTS
