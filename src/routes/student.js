@@ -96,7 +96,7 @@ student.get('/exams/:id', async (c) => {
           ORDER BY random()
           LIMIT ${examData.numberOfQuestions}
         `;
-        rows = available.map((q, i) => ({ questionId: q.id, order: i }));
+        rows = available.filter(q => q && q.id != null).map((q, i) => ({ questionId: q.id, order: i }));
         questions = available.map(q => ({ ...q, points: 1 }));
       } else {
         const manual = await sql`
@@ -106,7 +106,7 @@ student.get('/exams/:id', async (c) => {
           WHERE eq."examId" = ${examId}
           ORDER BY eq."order" ASC
         `;
-        rows = manual.map((q, i) => ({ questionId: q.id, order: i }));
+        rows = manual.filter(q => q && q.id != null).map((q, i) => ({ questionId: q.id, order: i }));
         questions = manual;
       }
 
