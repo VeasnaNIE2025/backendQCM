@@ -9,7 +9,8 @@
     "dev:worker": "wrangler dev",
     "deploy": "wrangler deploy",
     "db:to-postgres": "node scripts/convert-mysql-dump-to-postgres.js",
-    "db:sync": "node scripts/sync-db.js"
+    "db:sync": "node scripts/sync-db.js",
+    "db:sync:neon": "node scripts/sync-neon-to-local.js"
   },
   "keywords": [],
   "author": "",

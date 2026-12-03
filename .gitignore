@@ -2,3 +2,6 @@
 .dev.vars
 .wrangler
 node_modules
+
+# Local database dumps (Railway/Neon backups) — never commit
+backups/
