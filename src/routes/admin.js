@@ -133,7 +133,181 @@ adminRouter.get('/users/template', async (c) => {
   }
 });
 
-// ── 📤 POST /users/import — Import អ្នកប្រើប្រាស់ពី Excel ──
+// ── 📤 POST /users/import-batch — Import ជា JSON batch (គ្មាន xlsx/bcrypt) ──
+// ⚡ Cloudflare Workers Free: CPU limit 10ms/request → ការ parse Excel ឬ bcrypt hash
+// ក្នុង Worker ធ្វើឱ្យ request លើស limit → Cloudflare ត្រឡប់ 503 (គ្មាន CORS header
+// → browser រាយ «blocked by CORS policy» + net::ERR_FAILED) ហើយ data មិនចូលទាល់តែសោះ
+// ✅ ដំណោះស្រាយ: browser អាន Excel + hash ពាក្យសម្ងាត់ (bcrypt) រួចផ្ញើមកជា batch ≤25 ជួរ
+adminRouter.post('/users/import-batch', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const body = await c.req.json().catch(() => null);
+    const users = Array.isArray(body?.users) ? body.users : null;
+
+    if (!users) return c.json({ message: 'ទិន្នន័យមិនត្រឹមត្រូវ — ត្រូវផ្ញើ { users: [...] }' }, 400);
+    if (users.length === 0) return c.json({ message: 'មិនមានជួរទិន្នន័យក្នុង batch' }, 400);
+    if (users.length > 25) return c.json({ message: 'អាចផ្ញើបានត្រឹម 25 ជួរក្នុងមួយ batch' }, 400);
+
+    // ── ទាញទិន្នន័យទាំងអស់ក្នុង 2 queries ប៉ុណ្ណោះ (subrequest limit) ──
+    const [existingUsers, classRows] = await Promise.all([
+      sql`SELECT username, email FROM users`,
+      sql`SELECT id, name FROM classes`,
+    ]);
+
+    const takenUsernames = new Set(existingUsers.map(u => String(u.username || '').trim().toLowerCase()));
+    const takenEmails = new Set(existingUsers.map(u => String(u.email || '').trim().toLowerCase()));
+    const classIdSet = new Set(classRows.map(cls => cls.id));
+    const classIdByName = new Map(
+      classRows.map(cls => [String(cls.name || '').trim().toLowerCase(), cls.id])
+    );
+
+    const results = { success: [], errors: [] };
+    const pending = [];
+
+    for (let i = 0; i < users.length; i++) {
+      const u = users[i] || {};
+      const rowNumber = Number(u.row) || i + 2; // លេខជួរក្នុង Excel (+2 ព្រោះជួរទី 1 ជា header)
+      const username = String(u.username ?? '').trim();
+      const email = String(u.email ?? '').trim();
+      const passwordHash = String(u.passwordHash ?? '').trim();
+      const passwordLength = Number(u.passwordLength || 0);
+      const fullName = String(u.fullName ?? '').trim();
+      const roleInput = String(u.role ?? '').trim().toLowerCase();
+      const role = ['admin', 'teacher', 'student'].includes(roleInput) ? roleInput : 'student';
+      const className = String(u.className ?? '').trim();
+      const rawClassId = u.classId ?? '';
+      const rawActive = u.isActive ?? 1;
+
+      const fail = (message) =>
+        results.errors.push({ row: rowNumber, username, email, fullName, error: message });
+
+      // ── Validate required fields ───────────────────────
+      if (!username || !email || !fullName) {
+        fail('ខ្វះព័ត៌មានសំខាន់ (username, email, password, fullName)');
+        continue;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        fail(`អ៊ីមែល "${email}" មិនត្រឹមត្រូវ`);
+        continue;
+      }
+      if (!passwordLength || passwordLength < 6) {
+        fail('ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច 6 តួ');
+        continue;
+      }
+      // password ត្រូវមកជា bcrypt hash (browser ជា user ដែល hash) — មិនទទួល plain text
+      if (!/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(passwordHash)) {
+        fail('ពាក្យសម្ងាត់មិនបាន encrypt ត្រឹមត្រូវ — សូម import ម្តងទៀត');
+        continue;
+      }
+
+      // ── Check duplicates (in-memory, គ្មាន query) ──────
+      const usernameKey = username.toLowerCase();
+      const emailKey = email.toLowerCase();
+      if (takenUsernames.has(usernameKey) || takenEmails.has(emailKey)) {
+        fail('ឈ្មោះអ្នកប្រើ ឬ អ៊ីមែល មានរួចហើយ');
+        continue;
+      }
+
+      // ── Resolve classId (classId ឬ className) ──────────
+      let classId = null;
+      if (role === 'student') {
+        const hasClassId = rawClassId !== '' && rawClassId !== null && rawClassId !== undefined;
+        if (hasClassId) {
+          const cid = Number(rawClassId);
+          if (!Number.isInteger(cid)) { fail(`classId "${rawClassId}" មិនត្រឹមត្រូវ`); continue; }
+          if (!classIdSet.has(cid)) { fail(`classId "${rawClassId}" មិនមានក្នុងប្រព័ន្ធ`); continue; }
+          classId = cid;
+        } else if (className) {
+          const foundId = classIdByName.get(className.toLowerCase());
+          if (foundId === undefined) { fail(`ថ្នាក់ "${className}" មិនមានក្នុងប្រព័ន្ធ`); continue; }
+          classId = foundId;
+        }
+        // classId = null បើ student មិនមានថ្នាក់ (អនុញ្ញាត)
+      }
+
+      takenUsernames.add(usernameKey);
+      takenEmails.add(emailKey);
+      pending.push({
+        rowNumber, username, email, password: passwordHash, fullName, role, classId,
+        isActive: !(
+          rawActive === 0 || rawActive === '0' || rawActive === false ||
+          String(rawActive).toLowerCase() === 'false'
+        ),
+      });
+    }
+
+    // ── Insert ទាំងអស់ក្នុង query តែមួយ (1 subrequest) ─────
+    let inserted = [];
+    if (pending.length > 0) {
+      const payload = JSON.stringify(pending.map(item => ({
+        username: item.username,
+        email: item.email,
+        password: item.password,
+        fullName: item.fullName,
+        role: item.role,
+        classId: item.classId,
+        isActive: item.isActive,
+      })));
+
+      try {
+        inserted = await sql`
+          INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+          SELECT x.username, x.email, x.password, x."fullName", x.role, x."classId", x."isActive", NOW(), NOW()
+          FROM jsonb_to_recordset(${payload}::jsonb)
+            AS x(username text, email text, password text, "fullName" text, role text, "classId" int, "isActive" boolean)
+          RETURNING id, username
+        `;
+      } catch (batchError) {
+        // បើ batch បរាជ័យ (ឧ. duplicate កើតឡើងពីអ្នកផ្សេងក្នុងពេលតែមួយ) → សាកម្តងមួយជួរ
+        console.error('Batch insert failed, falling back to per-row:', batchError.message);
+        for (const item of pending) {
+          try {
+            const one = await sql`
+              INSERT INTO users (username, email, password, "fullName", role, "classId", "isActive", "createdAt", "updatedAt")
+              VALUES (${item.username}, ${item.email}, ${item.password}, ${item.fullName}, ${item.role}, ${item.classId}, ${item.isActive}, NOW(), NOW())
+              RETURNING id
+            `;
+            results.success.push({ row: item.rowNumber, id: one[0]?.id, username: item.username, email: item.email });
+          } catch (rowError) {
+            results.errors.push({
+              row: item.rowNumber,
+              username: item.username,
+              email: item.email,
+              fullName: item.fullName,
+              error: rowError.message,
+            });
+          }
+        }
+      }
+
+      if (inserted.length > 0) {
+        const idByUsername = new Map(inserted.map(u => [u.username, u.id]));
+        for (const item of pending) {
+          results.success.push({
+            row: item.rowNumber,
+            id: idByUsername.get(item.username),
+            username: item.username,
+            email: item.email,
+          });
+        }
+      }
+    }
+
+    return c.json({
+      message: `ជោគជ័យ ${results.success.length} នាក់, បរាជ័យ ${results.errors.length}`,
+      totalRows: users.length,
+      details: { success: results.success, errors: results.errors },
+    });
+  } catch (e) {
+    console.error('Import batch error:', e);
+    return c.json({ message: e.message }, 500);
+  }
+});
+
+
+// ── 📤 POST /users/import — (LEGACY) Import ឯកសារ Excel ដោយផ្ទាល់ (multipart) ──
+// ⚠️ មិនណែនាំប្រើលើ Cloudflare Workers Free: parse xlsx + bcrypt ក្នុង Worker
+//    → លើស CPU limit 10ms → 503. Frontend ប្រើ /users/import-batch ជំនួសវិញ។
 adminRouter.post('/users/import', async (c) => {
   try {
     const sql = getSQL(c.env);
