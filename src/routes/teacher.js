@@ -215,10 +215,17 @@ teacher.get('/assignments/:subjectId', async (c) => {
 teacher.post('/assignments', async (c) => {
   try {
     const sql = getSQL(c.env);
-    const { subjectId, title, description, dueDate, maxScore } = await c.req.json();
+    const { subjectId, title, description, dueDate, totalPoints, maxScore, classId } = await c.req.json();
+    const teacherId = c.get('user').id;
+    const points = Number(totalPoints ?? maxScore ?? 100);
+
+    if (!subjectId) return c.json({ message: 'សូមជ្រើសរើសមុខវិជ្ជា' }, 400);
+    if (!classId)   return c.json({ message: 'សូមជ្រើសរើសថ្នាក់' }, 400);
+    if (!dueDate)   return c.json({ message: 'សូមបញ្ចូលកាលបរិច្ឆេទផុតកំណត់' }, 400);
+
     const rows = await sql`
-      INSERT INTO assignments ("subjectId", title, description, "dueDate", "maxScore", "createdAt", "updatedAt")
-      VALUES (${subjectId}, ${title}, ${description || ''}, ${dueDate || null}, ${maxScore || 100}, NOW(), NOW())
+      INSERT INTO assignments ("subjectId", title, description, "dueDate", "totalPoints", "classId", "createdBy", "createdAt", "updatedAt")
+      VALUES (${Number(subjectId)}, ${title}, ${description || ''}, ${dueDate}, ${points}, ${Number(classId)}, ${Number(teacherId)}, NOW(), NOW())
       RETURNING *
     `;
     return c.json(rows[0], 201);
@@ -229,13 +236,15 @@ teacher.put('/assignments/:id', async (c) => {
   try {
     const sql = getSQL(c.env);
     const id = c.req.param('id');
-    const { title, description, dueDate, maxScore } = await c.req.json();
+    const { title, description, dueDate, totalPoints, maxScore, classId } = await c.req.json();
+    const points = totalPoints ?? maxScore;
     await sql`
       UPDATE assignments SET
         title = COALESCE(${title}, title),
         description = COALESCE(${description}, description),
         "dueDate" = COALESCE(${dueDate}, "dueDate"),
-        "maxScore" = COALESCE(${maxScore}, "maxScore"),
+        "totalPoints" = COALESCE(${points !== undefined && points !== null && points !== '' ? Number(points) : null}, "totalPoints"),
+        "classId" = COALESCE(${classId ? Number(classId) : null}, "classId"),
         "updatedAt" = NOW()
       WHERE id = ${id}
     `;
@@ -258,7 +267,7 @@ teacher.get('/submissions/:assignmentId', async (c) => {
     const assignmentId = c.req.param('assignmentId');
     const rows = await sql`
       SELECT sub.*, u."fullName" as "studentName"
-      FROM assignment_submissions sub
+      FROM submissions sub
       JOIN users u ON sub."studentId" = u.id
       WHERE sub."assignmentId" = ${assignmentId}
       ORDER BY sub."createdAt" DESC
@@ -273,13 +282,15 @@ teacher.put('/submissions/:submissionId/grade', async (c) => {
     const submissionId = c.req.param('submissionId');
     const { grade, feedback } = await c.req.json();
     await sql`
-      UPDATE assignment_submissions SET
+      UPDATE submissions SET
         grade = ${grade},
         feedback = ${feedback || null},
+        status = 'graded',
+        "gradedAt" = NOW(),
         "updatedAt" = NOW()
       WHERE id = ${submissionId}
     `;
-    const rows = await sql`SELECT * FROM assignment_submissions WHERE id = ${submissionId}`;
+    const rows = await sql`SELECT * FROM submissions WHERE id = ${submissionId}`;
     return c.json(rows[0]);
   } catch (e) { return c.json({ message: e.message }, 500); }
 });

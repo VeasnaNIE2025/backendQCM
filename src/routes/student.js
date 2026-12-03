@@ -86,6 +86,8 @@ student.get('/exams/:id', async (c) => {
     let questions = [];
 
     if (studentQuestions.length === 0) {
+      let rows;
+
       if (isRandomMode) {
         const available = await sql`
           SELECT q.* FROM exam_questions eq
@@ -94,12 +96,7 @@ student.get('/exams/:id', async (c) => {
           ORDER BY random()
           LIMIT ${examData.numberOfQuestions}
         `;
-        for (let i = 0; i < available.length; i++) {
-          await sql`
-            INSERT INTO student_exam_questions ("examId", "studentId", "questionId", "order", "createdAt", "updatedAt")
-            VALUES (${examId}, ${studentId}, ${available[i].id}, ${i}, NOW(), NOW())
-          `;
-        }
+        rows = available.map((q, i) => ({ questionId: q.id, order: i }));
         questions = available.map(q => ({ ...q, points: 1 }));
       } else {
         const manual = await sql`
@@ -109,13 +106,17 @@ student.get('/exams/:id', async (c) => {
           WHERE eq."examId" = ${examId}
           ORDER BY eq."order" ASC
         `;
-        for (let i = 0; i < manual.length; i++) {
-          await sql`
-            INSERT INTO student_exam_questions ("examId", "studentId", "questionId", "order", "createdAt", "updatedAt")
-            VALUES (${examId}, ${studentId}, ${manual[i].id}, ${i}, NOW(), NOW())
-          `;
-        }
+        rows = manual.map((q, i) => ({ questionId: q.id, order: i }));
         questions = manual;
+      }
+
+      // Insert តែ 1 query (table ពិតគ្មាន column "updatedAt")
+      if (rows.length > 0) {
+        await sql`
+          INSERT INTO student_exam_questions ("examId", "studentId", "questionId", "order", "createdAt")
+          SELECT ${Number(examId)}::int, ${Number(studentId)}::int, x."questionId", x."order", NOW()
+          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS x("questionId" int, "order" int)
+        `;
       }
     } else {
       questions = await sql`
@@ -264,15 +265,111 @@ student.get('/assignments', async (c) => {
     const sql = getSQL(c.env);
     const user = c.get('user');
     const rows = await sql`
-      SELECT a.*, s.name as "subjectName"
+      SELECT a.*, s.name as "subjectName",
+             sub.id as "submissionId", sub.status as "submissionStatus",
+             sub.grade, sub.feedback, sub."fileUrl", sub."submittedAt"
       FROM assignments a
       JOIN subjects s ON a."subjectId" = s.id
-      JOIN class_subjects cs ON cs."subjectId" = s.id
-      WHERE cs."classId" = ${user.classId}
+      LEFT JOIN submissions sub ON sub."assignmentId" = a.id AND sub."studentId" = ${user.id}
+      WHERE a."classId" = ${user.classId}
       ORDER BY a."dueDate" ASC
     `;
     return c.json(rows);
   } catch (e) { return c.json({ message: e.message }, 500); }
+});
+
+// ── POST /api/student/assignments/:id/submit — ដាក់ស្នាដៃ ────
+student.post('/assignments/:id/submit', async (c) => {
+  try {
+    const sql = getSQL(c.env);
+    const assignmentId = c.req.param('id');
+    const user = c.get('user');
+    const studentId = user.id;
+
+    const found = await sql`
+      SELECT id, "classId", "dueDate" FROM assignments WHERE id = ${assignmentId}
+    `;
+    if (!found.length) return c.json({ message: 'មិនឃើញកិច្ចការ' }, 404);
+
+    const assignment = found[0];
+    if (assignment.classId && user.classId && Number(assignment.classId) !== Number(user.classId)) {
+      return c.json({ message: 'កិច្ចការនេះមិនមែនសម្រាប់ថ្នាក់របស់អ្នក' }, 403);
+    }
+    if (assignment.dueDate && new Date() > parseUTC(assignment.dueDate)) {
+      return c.json({ message: 'កិច្ចការនេះផុតកំណត់ហើយ' }, 400);
+    }
+
+    const formData = await c.req.formData();
+    const file = formData.get('file');
+    if (!file || typeof file === 'string') return c.json({ message: 'សូមជ្រើសរើសឯកសារ' }, 400);
+
+    // ── Upload ទៅ Cloudinary (auto: pdf/doc/xlsx) ─────────────
+    const cloudName = c.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey    = c.env.CLOUDINARY_API_KEY;
+    const apiSecret = c.env.CLOUDINARY_API_SECRET;
+    if (!cloudName || !apiKey || !apiSecret) {
+      return c.json({ message: 'Cloudinary មិនបានកំណត់' }, 500);
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const msgBuffer = new TextEncoder().encode(`timestamp=${timestamp}${apiSecret}`);
+    const hashBuffer = await crypto.subtle.digest('SHA-1', msgBuffer);
+    const signature = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const uploadForm = new FormData();
+    uploadForm.append('file', file);
+    uploadForm.append('api_key', apiKey);
+    uploadForm.append('timestamp', timestamp.toString());
+    uploadForm.append('signature', signature);
+
+    const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
+      method: 'POST',
+      body: uploadForm
+    });
+    const uploaded = await response.json();
+    if (!response.ok) return c.json({ message: uploaded.error?.message || 'Upload បរាជ័យ' }, 400);
+
+    const meta = {
+      fileUrl: uploaded.secure_url,
+      fileName: file.name || 'file',
+      fileType: file.type || null,
+      fileSize: typeof file.size === 'number' ? file.size : null,
+    };
+
+    const existing = await sql`
+      SELECT id FROM submissions WHERE "assignmentId" = ${assignmentId} AND "studentId" = ${studentId}
+    `;
+
+    let rows;
+    if (existing.length > 0) {
+      rows = await sql`
+        UPDATE submissions SET
+          "fileUrl" = ${meta.fileUrl},
+          "fileName" = ${meta.fileName},
+          "fileType" = ${meta.fileType},
+          "fileSize" = ${meta.fileSize},
+          status = 'submitted',
+          "submittedAt" = NOW(),
+          grade = NULL,
+          feedback = NULL,
+          "gradedAt" = NULL,
+          "updatedAt" = NOW()
+        WHERE id = ${existing[0].id}
+        RETURNING *
+      `;
+    } else {
+      rows = await sql`
+        INSERT INTO submissions ("assignmentId", "studentId", "fileUrl", "fileName", "fileType", "fileSize", status, "submittedAt", "createdAt", "updatedAt")
+        VALUES (${Number(assignmentId)}, ${Number(studentId)}, ${meta.fileUrl}, ${meta.fileName}, ${meta.fileType}, ${meta.fileSize}, 'submitted', NOW(), NOW(), NOW())
+        RETURNING *
+      `;
+    }
+
+    return c.json({ message: 'ដាក់ស្នាដៃដោយជោគជ័យ', submission: rows[0] }, 201);
+  } catch (e) {
+    console.error('Error in submitAssignment:', e);
+    return c.json({ message: e.message }, 500);
+  }
 });
 
 student.get('/my-submissions', async (c) => {
@@ -281,7 +378,7 @@ student.get('/my-submissions', async (c) => {
     const studentId = c.get('user').id;
     const rows = await sql`
       SELECT sub.*, a.title as "assignmentTitle"
-      FROM assignment_submissions sub
+      FROM submissions sub
       JOIN assignments a ON sub."assignmentId" = a.id
       WHERE sub."studentId" = ${studentId}
       ORDER BY sub."createdAt" DESC
