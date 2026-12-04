@@ -148,7 +148,8 @@ const {
 } = require('../controllers/questionController');
 
 const {
-  getExams, getExamById, createExam, updateExam, deleteExam
+  getExams, getExamById, createExam, updateExam, deleteExam,
+  getExamRetakes, grantRetake, revokeRetake
 } = require('../controllers/examController');
 
 const {
@@ -239,6 +240,11 @@ router.post('/exams',      createExam);
 router.get('/exams/:id',   getExamById);
 router.put('/exams/:id',   updateExam);
 router.delete('/exams/:id', deleteExam);
+
+// ── Exam Retake (ប្រឡងសា) routes ──────────────────────────────
+router.get('/exams/:id/retakes',  getExamRetakes);
+router.post('/exams/:id/retakes', grantRetake);
+router.delete('/retakes/:id',     revokeRetake);
 
 // ── Report routes ─────────────────────────────────────────────
 router.get('/reports/statistics',          getStatistics);
