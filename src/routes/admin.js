@@ -1557,10 +1557,13 @@ adminRouter.get('/export/subject-performance', async (c) => {
   } catch (e) { return c.json({ message: e.message }, 500); }
 });
 
-// ── Export Result as PDF ───────────────────────────────────────
-// NOTE: pdf-lib doesn't support complex Khmer font rendering well.
-// We return JSON data for the frontend to render/print instead.
-// For full PDF with Khmer, we'd need a headless browser — not feasible in Workers.
+// ── Export Result as PDF (ទិន្នន័យ JSON) ──────────────────────────
+// ⚠️ IMPORTANT: path នេះបញ្ចប់ដោយ `/pdf` ប៉ុន្តែវា **មិនផ្ញើ PDF** — វាផ្ញើ JSON
+//    ({ result, answers }) ទៅ frontend វិញ។
+//    មូលហេតុ: pdf-lib មិនគាំទ្រការតម្រៀបអក្សរខ្មែរ (complex script shaping)
+//    ហើយ pdfkit មិនដំណើរការលើ Workers (ត្រូវការ `fs` + Node streams)។
+//    Frontend (`src/utils/examResultReport.js`) យក JSON នេះទៅបង្ហាញជា A4
+//    រួចប្រើ browser "Print → Save as PDF" → អក្សរខ្មែរត្រឹមត្រូវ ១០០%។
 adminRouter.get('/export/result/:resultId/pdf', async (c) => {
   try {
     const sql = getSQL(c.env);
@@ -1585,14 +1588,15 @@ adminRouter.get('/export/result/:resultId/pdf', async (c) => {
     const answers = await sql`
       SELECT sa."selectedOption", sa."isCorrect", sa."pointsEarned",
              q."questionText", q."correctAnswer", q.points,
-             q.option_a, q.option_b, q.option_c, q.option_d
+             q.option_a, q.option_b, q.option_c, q.option_d,
+             q."imageUrl"
       FROM student_answers sa
       JOIN questions q ON sa."questionId" = q.id
       WHERE sa."resultId" = ${resultId}
       ORDER BY sa.id ASC
     `;
 
-    // Return JSON — frontend renders/prints as PDF
+    // JSON ទៅ frontend → បង្ហាញ A4 រួច "Print → Save as PDF"
     return c.json({ result: result[0], answers });
   } catch (e) { return c.json({ message: e.message }, 500); }
 });
